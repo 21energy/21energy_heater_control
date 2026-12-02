@@ -9,8 +9,22 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 import aiohttp
+from awesomeversion import AwesomeVersion
+from awesomeversion.exceptions import AwesomeVersionException
 
 from .const import LOGGER
+
+DEVICE_PLATFORM_CONTRACT_MIN_VERSION = AwesomeVersion("0.5.136")
+
+DEVICE_PLATFORM_HASHRATE_FIELDS = (
+    ("hashrate_5s", "mhs5S"),
+    ("hashrate_1m", "mhs1M"),
+    ("hashrate_5m", "mhs5M"),
+    ("hashrate_15m", "mhs15M"),
+    ("hashrate_24h", "mhs24H"),
+    # The device fills mhsAv with the 5 s value; since-restart keeps the sensor's meaning.
+    ("hashrate_av", "mhsSinceRestart"),
+)
 
 
 class HeaterControlApiClientError(Exception):
@@ -57,6 +71,37 @@ def pick(primary: str, fallback: str, source: dict):
     return val
 
 
+def _uses_device_platform_contract(version: str | None) -> bool:
+    try:
+        return AwesomeVersion(version) >= DEVICE_PLATFORM_CONTRACT_MIN_VERSION
+    except AwesomeVersionException:
+        return False
+
+
+def _apply_device_platform_summary(data: dict, device_summary: dict) -> None:
+    mining = (device_summary.get("forgeSummary") or {}).get("miningDevices") or {}
+    data["status_running"] = data["status"] is True and mining.get("enabled") == 1
+    if mining.get("powerTargetW") is not None:
+        data["power_limit"] = mining["powerTargetW"] / 3
+    data["power_consumption"] = mining.get("powerConsumptionW")
+
+    pools = device_summary.get("poolStatus")
+    if isinstance(pools, list) and pools:
+        data["poolstatus"] = "alive" if any(alive is True for alive in pools) else "dead"
+
+    # Only present while the heater runs; the sensors reading it are unavailable otherwise.
+    bos = device_summary.get("bosMinerSummary") or {}
+    if "foundBlocks" in bos:
+        data["foundblocks"] = bos["foundBlocks"]
+    consumption = (bos.get("power") or {}).get("approxConsumptionW")
+    if consumption is not None and consumption >= 0:
+        data["power_consumption"] = consumption
+    hashrate = bos.get("realHashrate") or {}
+    for key, field in DEVICE_PLATFORM_HASHRATE_FIELDS:
+        if field in hashrate:
+            data[key] = hashrate[field]
+
+
 class DeviceApiClientBase(ABC):
     """Abstract base class all device API clients must implement."""
 
@@ -89,7 +134,10 @@ class HeaterControlApiClient(DeviceApiClientBase):
     async def async_get_data(self) -> Any:
         """Get all data from the API."""
         data = {}
-        data["status"] = await self.async_get_status()
+        device_summary = await self._async_get_value("status/summary")
+        if not isinstance(device_summary, dict):
+            device_summary = {}
+        data["status"] = True
         data["fanspeed"] = int(float(await self._async_get_value("heater/status/fan")))
         data["powertarget"] = await self._async_get_value("heater/powerTarget")
         raw_watt = await self._async_get_value("heater/powerTarget/watt")
@@ -100,9 +148,22 @@ class HeaterControlApiClient(DeviceApiClientBase):
         data["status_temperature"] = await self._async_get_value(
             "heater/status/temperature"
         )
+        # The replacement network/networkStatus requires a device token this integration does not have.
         data["network_status"] = await self.async_get_networkStatus()
         data["pool_config"] = await self.async_get_poolConfig()
 
+        version = (device_summary.get("firmwareVersion") or {}).get("controlversion")
+        if _uses_device_platform_contract(version):
+            _apply_device_platform_summary(data, device_summary)
+        else:
+            await self._apply_legacy_summary(data)
+
+        data["enable"] = data["status_running"]
+        data["heater"] = self._data
+
+        return data
+
+    async def _apply_legacy_summary(self, data: dict) -> None:
         status_summary = await self._async_get_value("heater/status/summary")
 
         # v0.4.x and up
@@ -164,7 +225,7 @@ class HeaterControlApiClient(DeviceApiClientBase):
             if miner:
                 # found blocks
                 if "found_blocks" in miner:
-                    data["found_blocks"] = miner.get("found_blocks")
+                    data["foundblocks"] = miner.get("found_blocks")
 
                 # real_hashrate provides multiple windows in GH/s -> convert to MH/s
                 real = miner.get("real_hashrate") or {}
@@ -249,11 +310,6 @@ class HeaterControlApiClient(DeviceApiClientBase):
             data["status_running"] = (
                     data["status"] is True and "tunerStatus" in status_summary
             )
-
-        data["enable"] = data["status_running"]
-        data["heater"] = self._data
-
-        return data
 
     async def async_set_powerTarget(self, value: int) -> None:
         """Set the Power target. Values must between 0 and 4."""

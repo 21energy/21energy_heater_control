@@ -205,10 +205,12 @@ class HeaterControlSensor(HeaterControlEntity, SensorEntity):
             net_status = self.coordinator.data.get("network_status")
             if net_status is None:
                 return None
-            return net_status.get("ssid")
+            if net_status.get("ssid"):
+                return net_status["ssid"]
+            return "LAN" if net_status.get("type") == "eth" else None
         elif self.entity_description.key == "network_quality":
             net_state = self.coordinator.data.get("network_status")
-            if net_state is None:
+            if net_state is None or net_state.get("quality") is None:
                 return None
             return f"{net_state.get('quality')}/{net_state.get('max_quality')}"
         elif self.entity_description.key == "pool_1":
